@@ -562,6 +562,67 @@
         document.getElementById('memberModalOverlay').addEventListener('click', closeMemberModal);
         document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeMemberModal(); });
 
+        // ---- Photo upload helpers -------------------------------------------------
+        // Big photos (e.g. retouched PNGs) can fail to upload on slow or mobile connections and show
+        // "Failed to fetch". We shrink them in the browser first and retry once if the network drops.
+        async function prepareImage(file) {
+            const MAX_SIDE = 1600;
+            try {
+                if (!file.type || !file.type.startsWith('image/') || file.type === 'image/gif' || file.type === 'image/svg+xml') return file;
+                const bitmap = await createImageBitmap(file);
+                const scale = Math.min(1, MAX_SIDE / Math.max(bitmap.width, bitmap.height));
+                if (scale === 1 && file.size <= 2 * 1024 * 1024) { if (bitmap.close) bitmap.close(); return file; }
+                const w = Math.max(1, Math.round(bitmap.width * scale));
+                const h = Math.max(1, Math.round(bitmap.height * scale));
+                const canvas = document.createElement('canvas');
+                canvas.width = w; canvas.height = h;
+                canvas.getContext('2d').drawImage(bitmap, 0, 0, w, h);
+                if (bitmap.close) bitmap.close();
+                // Keep PNG (logos with transparency) when it stays small
+                if (file.type === 'image/png') {
+                    const png = await new Promise(res => canvas.toBlob(res, 'image/png'));
+                    if (png && png.size <= 2.5 * 1024 * 1024) return new File([png], file.name, { type: 'image/png' });
+                }
+                // Otherwise JPEG, with white behind any transparency
+                const flat = document.createElement('canvas');
+                flat.width = w; flat.height = h;
+                const fctx = flat.getContext('2d');
+                fctx.fillStyle = '#ffffff';
+                fctx.fillRect(0, 0, w, h);
+                fctx.drawImage(canvas, 0, 0);
+                const jpeg = await new Promise(res => flat.toBlob(res, 'image/jpeg', 0.85));
+                if (jpeg && jpeg.size < file.size) {
+                    return new File([jpeg], file.name.replace(/\.[^.]+$/, '') + '.jpg', { type: 'image/jpeg' });
+                }
+                return file;
+            } catch (e) {
+                return file; // could not be decoded here (e.g. HEIC): upload the original
+            }
+        }
+
+        async function uploadPhoto(file, attempt = 1) {
+            const formData = new FormData();
+            formData.append('file', file);
+            formData.append('upload_preset', 'members');
+            formData.append('folder', '100 TRUSTEES');
+            try {
+                const response = await fetch('https://api.cloudinary.com/v1_1/dfozevcbl/image/upload', { method: 'POST', body: formData });
+                if (!response.ok) return { ok: false, network: false };
+                const data = await response.json();
+                return { ok: true, url: data.secure_url };
+            } catch (err) {
+                if (attempt < 2) {
+                    await new Promise(r => setTimeout(r, 1200));
+                    return uploadPhoto(file, attempt + 1);
+                }
+                return { ok: false, network: true };
+            }
+        }
+
+        const UPLOAD_NETWORK_MSG = "We couldn't upload your photo because the connection dropped. Please check your internet and press Submit again. Your details are still filled in.";
+        const UPLOAD_REFUSED_MSG = "Your photo couldn't be uploaded. Please try a different image (JPG or PNG, under 10 MB).";
+        const SEND_NETWORK_MSG = "We couldn't send your application. Please check your internet connection and press Submit again. Your details are still filled in.";
+
         document.getElementById('signupForm').addEventListener('submit', async function(e) {
             e.preventDefault();
             const name = document.getElementById('memberName').value;
@@ -588,23 +649,22 @@
 
             try {
                 const imageUrls = [];
-                for (const file of files) {
-                    const formData = new FormData();
-                    formData.append('file', file);
-                    formData.append('upload_preset', 'members');
-                    formData.append('folder', '100 TRUSTEES');
-                    const uploadResponse = await fetch(`https://api.cloudinary.com/v1_1/dfozevcbl/image/upload`, { method: 'POST', body: formData });
-                    if (uploadResponse.ok) {
-                        const data = await uploadResponse.json();
-                        imageUrls.push(data.secure_url);
-                    }
+                let lastFailure = null;
+                const fileList = Array.from(files);
+                for (let i = 0; i < fileList.length; i++) {
+                    submitBtn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Uploading photo ' + (i + 1) + ' of ' + fileList.length + '...';
+                    const prepared = await prepareImage(fileList[i]);
+                    const result = await uploadPhoto(prepared);
+                    if (result.ok) imageUrls.push(result.url);
+                    else lastFailure = result;
                 }
                 if (imageUrls.length === 0) {
-                    alert('Failed to upload images. Please try again.');
+                    alert(lastFailure && lastFailure.network ? UPLOAD_NETWORK_MSG : UPLOAD_REFUSED_MSG);
                     submitBtn.disabled = false;
                     submitBtn.innerHTML = '<i class="fa-regular fa-paper-plane"></i> Submit Application';
                     return;
                 }
+                submitBtn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Submitting...';
                 const roleWithLocation = location ? `${role} / ${location}` : role;
                 const response = await fetch(apiUrl('signup'), {
                     method: 'POST',
@@ -635,7 +695,7 @@
                     alert(result.error || 'Something went wrong. Please try again.');
                 }
             } catch (error) {
-                alert('❌ ' + error.message);
+                alert(error instanceof TypeError ? SEND_NETWORK_MSG : '❌ ' + error.message);
             }
             submitBtn.disabled = false;
             submitBtn.innerHTML = '<i class="fa-regular fa-paper-plane"></i> Submit Application';
